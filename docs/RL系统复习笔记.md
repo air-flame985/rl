@@ -4,6 +4,10 @@
 
 文中的数字、默认参数和公式来自当前仓库代码。为了帮助理解而编写的轨迹会明确标成“示意例子”，不要把它当作历史训练日志。
 
+这个项目的 RL 不是“给一个问题直接生成答案再打分”，而是把模型放进一个最多 12 步的检索环境中，训练它学会：
+
+> 分解问题 → 搜索语料 → 打开证据 → 多跳推理 → 引用证据 → 提交精确答案
+
 ---
 
 ## 1. 先用一张图建立整体认识
@@ -54,6 +58,24 @@ HotpotQA distractor validation split 有 7,405 道题。每题原始上下文包
 所以这里不是从 7,405 道题“生成”了 66,581 个新段落，而是把所有题随附的 10 段上下文合并成一个全局语料库，再去重。
 
 训练和评测时，模型不会直接拿到某题原配的 10 段。它只拿到问题，必须从整个 66,581 段语料中检索。这使任务从“在十选二里找证据”变成真正的开放域多跳检索。
+
+```mermaid
+flowchart LR
+    A["HotpotQA validation<br/>7,405 题"] --> B["10 段/题<br/>2 gold + 8 distractor"]
+    B --> C["跨题按标题去重<br/>66,581 个维基段落"]
+    C --> D["冻结语料<br/>记录 SHA-256"]
+    D --> E["手写 BM25 索引"]
+    A --> F["闭卷泄漏检测"]
+    F --> G["deepseek-chat"]
+    F --> H["deepseek-v4-flash"]
+    G --> I["泄漏集合取并集"]
+    H --> I
+    I --> J["丢弃泄漏题<br/>及覆盖不足题"]
+    J --> K["保留 2,824 题"]
+    K --> L["train 1,908"]
+    K --> M["dev 457"]
+    K --> N["test 459"]
+```
 
 代码位置：[`rl/corpus/hotpot.py`](../rl/corpus/hotpot.py)，语料清单：[`rl/data/corpus/manifest.json`](../rl/data/corpus/manifest.json)。
 
@@ -137,6 +159,19 @@ HotpotQA 的维基事实很可能已存在于大模型预训练数据中。如�
 所有题的 `level` 都是 `hard`，所以按 `level` 分层没有意义。代码真正维持的是 bridge/comparison 比例。每个 split 都写入 SHA-256，防止数据悄悄变化后仍拿旧结果比较。
 
 代码位置：[`rl/tasks/split.py`](../rl/tasks/split.py)，冻结切分：[`rl/data/splits/`](../rl/data/splits/)。
+
+### 2.6 什么被“冻结”，怎样避免不同环境的数据混用
+
+这个任务的 reward 不只依赖问题和答案，也依赖模型当时能检索到什么、看到了怎样的提示词和模板。因此项目保存或校验多层指纹：
+
+- 语料 manifest 记录文档数量和内容 SHA-256；
+- train/dev/test 各自记录内容 SHA-256；
+- 每条 trajectory 的 `EnvStamp` 记录语料 hash、语料数量、preset、最大步数和模型名称；
+- system prompt 记录 SHA-256；
+- 训练轨迹记录固定 chat template 的 SHA-256；
+- 工具集合由明确的 `deepresearch` preset 固定，而不是使用会随代码扩展的通配符。
+
+导出训练数据时，环境指纹不一致的轨迹会被拒绝混合。这样可以避免“表面上都是 HotpotQA，实际 system prompt、语料或模板已经不同”的数据悄悄进入同一轮训练。
 
 ---
 
@@ -467,6 +502,8 @@ HotpotQA 有标准答案，所以这里并不是“没有标准答案参考”�
 
 答案按照 HotpotQA/SQuAD 规范做大小写、标点、冠词等归一化，然后检查 exact match。F1 会报告，但不进入训练 reward，避免模型通过多写词来对冲。
 
+归一化具体包括：转小写、去 Unicode 标点、去掉 `a/an/the`、合并空格。yes/no 是一个有意保留的例外：只要归一化后第一个词是正确的 `yes` 或 `no`，后面附带简短解释也算正确。
+
 ### 7.2 grounding
 
 模型提交的 citations 与两篇 `gold_doc_ids` 比较，计算 precision、recall 和 F1。引用正确证据的成功轨迹最多获得 `0.15 × grounding_f1` 的加分。
@@ -657,6 +694,29 @@ rollout concurrency= 16
 
 若第 10 步失败，训练 loss 仍可能变化，但 rollout 一直来自旧模型或基座，这是最危险的静默错误之一。因此启动前会检查 vLLM 是否开放运行时 LoRA 更新。
 
+```mermaid
+flowchart TD
+    A["从 active curriculum<br/>选择 HotpotQA 问题"] --> B["system prompt<br/>+ 3 个工具 schema + 问题"]
+    B --> C["本地 pinned template<br/>编码为 prompt token IDs"]
+    C --> D["发送到 vLLM<br/>/v1/completions"]
+    D --> E["采样 assistant token<br/>记录 token ID 与 logp_old"]
+    E --> F{"模型动作"}
+    F -->|corpus_search| G["BM25 搜索冻结语料"]
+    F -->|corpus_open| H["读取完整段落"]
+    G --> I["tool result 追加到事件日志"]
+    H --> I
+    I --> C
+    F -->|corpus_answer / 无工具 / 达到 12 步| J["episode 结束"]
+    J --> K["从事件日志抽取 Trace"]
+    K --> L["Outcome + Grounding<br/>+ Anti-gaming verifier"]
+    L --> M["标量 reward"]
+    M --> N["同题 G 条轨迹<br/>计算组内 advantage"]
+    N --> O["只训练 assistant token<br/>GRPO clipped loss + KL"]
+    O --> P["更新并保存 LoRA"]
+    P --> Q["热切换进 vLLM"]
+    Q --> A
+```
+
 代码位置：[`rl/train/loop.py`](../rl/train/loop.py)、[`rl/train/run_grpo.py`](../rl/train/run_grpo.py)。
 
 ---
@@ -686,6 +746,19 @@ rollout concurrency= 16
 - 不需要保留 token logprobs，也不更新参数。
 
 训练 rollout 与推理都执行相同的搜索 Agent，只是训练 rollout 还必须保存 token IDs 和 `logp_old`，并在结束后进入优化器。
+
+把两种模式并排看会更清楚：
+
+| | 训练 rollout | dev/test 评测 |
+|---|---|---|
+| temperature | `1.0` | `0.0` |
+| top-p | `0.95` | `0.95` |
+| 每题轨迹数 | `G=8`（默认） | `G=1` |
+| 是否记录 `logp_old` | 是 | 否 |
+| 是否反向传播 | 是 | 否 |
+| 是否调用 verifier | 是 | 是，但只用于报告 |
+
+普通网站中的 Harness 也采用“模型 → 工具 → 工具结果 → 再调用模型”的事件循环，但它的工具集合不是这里固定的三个 corpus 工具。只有使用 `deepresearch` preset、冻结语料和相同环境指纹时，才是本项目定义的 RL 任务。
 
 ---
 
@@ -744,7 +817,43 @@ python -m rl.dashboard.server
 
 ---
 
-## 14. 公开权重
+## 14. 代码默认配置与历史正式实验要分开看
+
+当前代码中的示例默认值是：
+
+- 基座：`Qwen/Qwen2.5-1.5B-Instruct`；
+- SFT：LoRA，默认 2 epochs、学习率 `1e-4`；
+- GRPO：默认 500 steps、学习率 `1e-6`；
+- `G=8`、clip epsilon `0.2`、KL coefficient `0.02`。
+
+仓库保存的正式历史实验后来使用的是 **Qwen3-8B**：SFT 训练 710 steps、最终约 1,419 个 tokenized examples，随后进行 500 steps GRPO。
+
+### Dev：457 题
+
+| 模型 | 答对 | 正确率 | 格式合法 | 错误轨迹 | 放弃作答 |
+|---|---:|---:|---:|---:|---:|
+| Qwen3-8B 基座 | 97/457 | 21.2% | — | — | — |
+| SFT | 170/457 | 37.2% | 399/457 | 6 | 52 |
+| GRPO-500 | 187/457 | 40.9% | 392/457 | 8 | 57 |
+
+GRPO-500 相比 SFT 净增 `+3.7%`，配对 bootstrap 95% 区间为 `[+0.7%, +6.8%]`。
+
+### Test：459 题
+
+| 模型 | 答对 | 正确率 | 格式合法 | 错误轨迹 | 放弃作答 |
+|---|---:|---:|---:|---:|---:|
+| SFT | 162/459 | 35.3% | 405/459 | 2 | 52 |
+| GRPO-500 | 190/459 | 41.4% | 393/459 | 6 | 60 |
+
+GRPO-500 相比 SFT 净增 `+6.1%`，配对 bootstrap 95% 区间为 `[+3.1%, +9.2%]`。
+
+这些结果支持“GRPO 提高了答案正确率”，但还不能推出 Agent 行为全面改善：GRPO 的格式合法数反而下降，而且历史实验只有一次主要训练，没有多随机种子复现。更重要的是，原始 launch receipt 和完整 optimizer 配置没有保存，因此当前代码默认参数不能被当作历史权重的精确训练参数。
+
+可核验报告见 [`docs/experiments/README.md`](experiments/README.md)、[`dev-comparison.md`](experiments/dev-comparison.md) 和 [`test-comparison.md`](experiments/test-comparison.md)。
+
+---
+
+## 15. 公开权重
 
 最终开放的是 LoRA adapter，不是可以单独运行的完整模型；加载时还需要 `Qwen/Qwen3-8B` 基座。
 
@@ -755,7 +864,7 @@ python -m rl.dashboard.server
 
 ---
 
-## 15. 最容易混淆的十句话
+## 16. 最容易混淆的十句话
 
 1. 66,581 是去重后的全局段落数，不是题目数。
 2. 模型运行时面对全库，不是只面对某题原配的 10 段。
@@ -770,7 +879,7 @@ python -m rl.dashboard.server
 
 ---
 
-## 16. 代码导航
+## 17. 代码导航
 
 | 想复习什么 | 文件 |
 |---|---|
