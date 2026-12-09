@@ -717,6 +717,51 @@ flowchart TD
     Q --> A
 ```
 
+### 10.1 七个关键细节
+
+1. **训练进程负责模板和分词。** 不把字符串 prompt 交给 vLLM 再套一遍可能变化的服务端模板；训练进程使用仓库内固定的 Qwen template 生成 `prompt_token_ids`，再调用 `/v1/completions`。
+2. **`logp_old` 必须在 rollout 采样时记录，之后保持冻结。** vLLM 为每个实际采样 token 返回当时策略的对数概率；训练只能重新计算当前策略的 `logp`，不能用当前模型补算或覆盖 `logp_old`。
+3. **工具执行结果先进入事件日志。** Assistant 生成工具调用后，Harness 执行 search/open/answer，并把调用和结果完整追加到 session event log。
+4. **下一轮生成会看到完整历史。** 下一次模型调用的上下文包含 system prompt、用户问题、此前 assistant 工具调用以及对应的工具结果，因此多跳检索的信息能逐轮累积。
+5. **完整 trajectory 结束后才打 reward。** Verifier 必须看到最终答案、全部引用、搜索词、打开过的段落和调用顺序，才能同时判断 outcome、grounding 与 anti-gaming。
+6. **只训练策略真正生成的 token。** System、user、tool result 参与上下文计算，但 loss mask 为 0；assistant 的普通文本、工具调用和每轮结束符 `<|im_end|>` 的 mask 为 1。
+7. **每次更新后立即热切换 LoRA。** 新 adapter 被保存并加载进 rollout 服务，下一 step 从刚更新的策略采样，维持 on-policy；否则 trainer 更新的是新模型，采样数据却持续来自旧模型。
+
+### 10.2 为什么绝对不能在训练时重算 `logp_old`
+
+`logp_old` 的含义不是“旧一点的某个概率”，而是：**生成这批 trajectory 时，行为策略对它实际选中每个 token 给出的概率。** 它是一次采样行为的历史记录，采样结束后必须像数据标签一样固定。
+
+GRPO/PPO 的重要性比率为：
+
+```text
+ratio_t = exp(logp_current_t - logp_old_t)
+```
+
+两个量的职责不同：
+
+- `logp_old_t`：rollout 时的采样策略，固定不变；
+- `logp_current_t`：正在训练的当前策略，需要重新 forward，且参与梯度计算。
+
+这个 ratio 用来测量“当前策略相对真正产生数据的策略移动了多少”。裁剪区间 `[0.8, 1.2]` 正是根据这个距离限制单次更新，防止当前策略突然远离 rollout 分布。
+
+假设训练时用当前模型重新计算并覆盖 `logp_old`：
+
+```text
+错误做法：
+logp_old := logp_current
+
+于是：
+ratio = exp(logp_current - logp_current) = 1
+```
+
+结果有三层问题：
+
+1. **PPO/GRPO clipping 失效。** Ratio 永远位于裁剪区间中央，`clip_fraction` 会虚假地接近 0，看起来训练非常稳定，实际只是没有测量策略漂移。
+2. **数据不再是相对于行为策略校正的。** 前一个 batch 更新参数后，后续 batch 的当前模型已经变了；用它重算“旧概率”等于改写采样历史，无法再判断数据究竟来自哪个策略。
+3. **模板或 tokenizer 的细小差异会进一步破坏对齐。** 事后从文本重新分词可能得到不同 token 边界，即使数值能算出来，也未必对应 rollout 当时真正选中的 token。
+
+训练开始时，如果 trainer 与 rollout 服务权重完全一致，`ratio` 本来就应当接近 1；区别在于，正确实现把 rollout 得到的 `logp_old` 固定下来。随着 optimizer 更新当前策略，`logp_current` 会变化，ratio 才能真实反映移动幅度并触发裁剪。项目因此要求 vLLM 在生成 token 的同一时刻返回 token IDs 和 log-probabilities，并检查二者严格对齐。
+
 代码位置：[`rl/train/loop.py`](../rl/train/loop.py)、[`rl/train/run_grpo.py`](../rl/train/run_grpo.py)。
 
 ---
