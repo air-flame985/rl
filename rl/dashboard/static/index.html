@@ -1,0 +1,67 @@
+<main class="shell">
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">DEEP RESEARCH TRAINING</p>
+      <h1>Apocalypse RL Lab</h1>
+      <p class="subtitle">Live GRPO telemetry from the append-only metrics log.</p>
+    </div>
+    <div class="topbar-actions">
+      <span id="status" class="status"><span></span>Waiting for metrics</span>
+      <button id="refresh" type="button">Refresh now</button>
+    </div>
+  </header>
+
+  <section class="stats" aria-label="Latest metrics">
+    <article><p>Step</p><strong id="step">—</strong><small id="adapter">No checkpoint yet</small></article>
+    <article><p>Mean reward</p><strong id="reward">—</strong><small>Current rollout batch</small></article>
+    <article><p>Train pass@1</p><strong id="train-pass">—</strong><small>Active curriculum sample</small></article>
+    <article class="accent"><p>Fixed dev pass@1</p><strong id="dev-pass">—</strong><small id="dev-note">Awaiting evaluation</small></article>
+  </section>
+
+  <section class="chart-grid">
+    <article class="panel wide">
+      <div class="panel-head">
+        <div><p class="kicker">PERFORMANCE</p><h2>Reward and accuracy</h2></div>
+        <div class="legend"><span class="s1">Train pass@1</span><span class="s2">Dev pass@1</span><span class="s3">Mean reward</span></div>
+      </div>
+      <div id="performance-chart" class="chart"></div>
+    </article>
+
+    <article class="panel">
+      <div class="panel-head">
+        <div><p class="kicker">OPTIMIZATION</p><h2>Training dynamics</h2></div>
+        <select id="optimization-select" aria-label="Optimization metric">
+          <option value="loss">Loss</option><option value="kl">KL</option>
+          <option value="entropy">Entropy</option><option value="clip_fraction">Clip fraction</option>
+          <option value="grad_norm">Gradient norm</option>
+        </select>
+      </div>
+      <div id="optimization-chart" class="chart"></div>
+    </article>
+
+    <article class="panel">
+      <div class="panel-head"><div><p class="kicker">BEHAVIOR</p><h2>Agent health</h2></div></div>
+      <div id="behavior-chart" class="chart"></div>
+      <div class="legend footer"><span class="s1">Format valid</span><span class="danger">Gave up</span><span class="s4">Voided</span></div>
+    </article>
+
+    <article class="panel">
+      <div class="panel-head"><div><p class="kicker">CURRICULUM</p><h2>Useful signal</h2></div></div>
+      <div id="curriculum-chart" class="chart"></div>
+      <div class="legend footer"><span class="s2">Active questions</span><span class="danger">Degenerate groups</span></div>
+    </article>
+
+    <article class="panel">
+      <div class="panel-head"><div><p class="kicker">THROUGHPUT</p><h2>Time per step</h2></div></div>
+      <div id="time-chart" class="chart"></div>
+      <div class="legend footer"><span class="s3">Rollout seconds</span><span class="s4">Train seconds</span></div>
+    </article>
+  </section>
+
+  <section class="panel table-panel">
+    <div class="panel-head"><div><p class="kicker">LATEST</p><h2>Recent optimizer steps</h2></div><p id="source" class="source"></p></div>
+    <div class="table-wrap"><table><thead><tr><th>Step</th><th>Reward</th><th>Pass@1</th><th>Dev</th><th>Loss</th><th>KL</th><th>Clip</th><th>Format</th><th>Active</th></tr></thead><tbody id="recent"></tbody></table></div>
+  </section>
+  <p id="error" class="error" role="alert"></p>
+</main>
+<script src="/app.js"></script>

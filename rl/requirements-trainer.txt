@@ -1,0 +1,39 @@
+# Training dependencies — the rented GPU box only.
+#
+# Install on top of rl/requirements.txt:
+#     pip install -r rl/requirements.txt -r rl/requirements-trainer.txt
+#
+# Never install these on a machine without a GPU: torch has no useful wheel for
+# aarch64-without-CUDA, and resolving one takes longer than the corpus build.
+#
+# ── About the version specifiers ─────────────────────────────────────
+# Floors, not exact pins. An earlier version of this file pinned exact releases
+# chosen from memory (`torch==2.6.0`, `vllm==0.8.5`) — neither exists on PyPI,
+# so `pip install` failed outright. Pinning a version nobody has tested is not
+# reproducibility, it is false precision.
+#
+# What is actually load-bearing is a small set of *features*, listed below. Any
+# release providing them works; the floors are the earliest ones known to.
+#
+#   vLLM must support:
+#     - `prompt` as a list of token ids on /v1/completions
+#       (rl/env/policy_adapter.py sends token ids so the server never applies a
+#        chat template — see course/18)
+#     - `logprobs` on /v1/completions, so `logp_old` is recorded at sampling time
+#     - runtime LoRA: /v1/load_lora_adapter and /v1/unload_lora_adapter, with
+#       VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 set on the server
+#
+#   transformers must support:
+#     - `apply_chat_template(..., tools=[...])`
+#     The return type of `tokenize=True` changed between 4.x (list) and 5.x
+#     (BatchEncoding); `rl/env/template.py::encode` handles both.
+#
+# Existing SFT and GRPO GPU runs are documented in docs/experiments.
+# Historical training revisions were not recorded. The constraints file captures
+# the current delivery environment, not a claimed historical environment.
+
+torch>=2.9
+vllm>=0.27
+peft>=0.15
+# 1.15 fixes FSDP2 + PEFT adapter export losing nonzero-rank shards.
+accelerate>=1.15
