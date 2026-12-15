@@ -113,7 +113,7 @@ def main() -> int:
     metrics = args.metrics.resolve()
     status = args.status.resolve() if args.status else None
     server = ThreadingHTTPServer((args.host, args.port), make_handler(metrics, status, args.limit))
-    print(f"Apocalypse RL dashboard: http://{args.host}:{args.port}")
+    print(f"PolyMe RL dashboard: http://{args.host}:{args.port}")
     print(f"Metrics: {metrics}")
     try:
         server.serve_forever()

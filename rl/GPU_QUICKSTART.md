@@ -1,5 +1,7 @@
 # GPU 机上从 `git clone` 到开始训练
 
+单机 4 × A100 40 GB 运行 Qwen3-8B 请看 [GiGPO 启动与对照实验](GIGPO.md)。
+
 这份文档从单卡起步；第 7 节给出同机多卡的 SFT、GRPO 和 rollout 推理命令。
 
 前置阅读不是必需的，但 [`course/18`](../course/18-rl-分词对齐与loss-mask.md) 解释了
@@ -24,8 +26,7 @@
 ## 1. 装依赖
 
 ```bash
-git clone https://github.com/lauxian5520/Apocalypse.git
-cd Apocalypse
+# 在包含本次代码修改的独立 rl 仓库根目录执行
 
 # 用 Python 3.12：下面的依赖解析就是在 3.12 上实测通过的
 conda create -n rl python=3.12 -y && conda activate rl
@@ -173,7 +174,7 @@ python -m rl.train.run_grpo \
 | 指标 | 它在说什么 |
 |---|---|
 | `all_zero_groups` > 0.7 | 组内奖励全一样，**梯度为零而算力照付**。回到第 5 步 |
-| `clip_fraction` ≈ 0 | 这一步几乎没更新。检查 `logp_old` 是不是被事后重算了 |
+| `clip_fraction` ≈ 0 | 同一轮只更新一次时很常见。结合 `grad_norm`、`optimizer_steps`、`mean_ratio` 判断 |
 | `gave_up` 上升 | 学会了「不答比检索更省」。确认塑形项门控在正确性之后 |
 
 `gave_up` 和 `voided` 最要紧，因为**它们可以和平均 reward 同时上升**——

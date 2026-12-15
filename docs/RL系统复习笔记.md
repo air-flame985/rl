@@ -1,4 +1,4 @@
-# Apocalypse RL 系统复习笔记
+# RL 系统复习笔记
 
 这份笔记回答一个中心问题：**一个 HotpotQA 问题进入系统后，模型如何检索、得到奖励，并通过 GRPO 更新；训练完成后，同一个问题在推理侧又如何运行？**
 
@@ -902,8 +902,8 @@ GRPO-500 相比 SFT 净增 `+6.1%`，配对 bootstrap 95% 区间为 `[+3.1%, +9.
 
 最终开放的是 LoRA adapter，不是可以单独运行的完整模型；加载时还需要 `Qwen/Qwen3-8B` 基座。
 
-- SFT LoRA：<https://huggingface.co/lauxian5520/apocalypse-qwen3-8b-sft>
-- GRPO-500 LoRA：<https://huggingface.co/lauxian5520/apocalypse-qwen3-8b-grpo500>
+- [SFT LoRA]()
+- [GRPO-500 LoRA]()
 
 如果目标是复现最终 RL 效果，应加载 GRPO-500；如果要研究 RL 带来的增量，则同时评估 SFT 和 GRPO-500。
 

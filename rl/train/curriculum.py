@@ -1,122 +1,161 @@
-"""Which questions are still worth training on, re-decided as the policy improves.
+"""Online curriculum. Replay selects question IDs for fresh on-policy rollouts."""
+from dataclasses import dataclass
+from fractions import Fraction
 
-Under GRPO a question contributes nothing once every rollout of it scores the
-same: the group's mean *is* each sample, every advantage is zero, and the
-gradient from that group is exactly zero. Those questions still cost a full G
-rollouts each, which at 8 samples of a 12-step episode is most of the step's
-wall clock spent on a guaranteed no-op.
 
-The naive fix — measure pass rates once with a strong teacher and drop the
-extremes — is wrong twice over:
+@dataclass(frozen=True)
+class CurriculumConfig:
+    replay_ratio: float = 0.10
+    cooldown: int = 30
+    max_cooldown: int = 200
+    easy_patience: int = 2
+    easy_cooldown: int = 100
 
-- **Measured against the wrong model.** A question the teacher solves 4/8 times
-  may be 0/8 for a 1.5B policy. Difficulty has to be calibrated against the
-  policy being trained.
-- **Measured once.** The useful band moves. Today's 0/8 question becomes
-  tomorrow's 3/8 as the policy improves — that is exactly the question you want
-  then — while today's 4/8 becomes 8/8 and stops teaching anything. A static
-  filter throws away its best future data and keeps its worst.
-
-So pass rates are re-estimated continuously from rollouts the run already
-collected. The rewards are free; they were computed to train on. Retirement is
-reversible: a question that goes quiet can come back when the estimate says so.
-"""
-from dataclasses import dataclass, field
-
-# Questions whose estimated pass rate sits outside this band produce no
-# gradient. The bounds are exclusive: exactly-0 and exactly-1 are the
-# degenerate cases, and a little margin keeps a question that is one lucky
-# rollout away from degenerate in the pool.
-ACTIVE_LOW = 0.05
-ACTIVE_HIGH = 0.95
-
-# How many recent rollouts of a question the estimate is based on. Short enough
-# to track a moving policy, long enough that one unlucky group does not retire a
-# good question.
-WINDOW = 16
-
-# Below this many observations a question is assumed active rather than judged.
-# Retiring on a single group of 8 would throw out most of the training set in
-# the first few steps, when the policy is at its worst.
-MIN_OBSERVATIONS = 8
+    def __post_init__(self):
+        if not 0 <= self.replay_ratio <= 1:
+            raise ValueError("--replay-ratio 必须在 [0, 1] 内")
+        if not 1 <= self.cooldown <= self.max_cooldown:
+            raise ValueError("冷却间隔必须满足 1 ≤ replay-cooldown ≤ replay-max-cooldown")
+        if min(self.easy_patience, self.easy_cooldown) < 1:
+            raise ValueError("简单题连续次数和复查间隔必须为正")
 
 
 @dataclass
 class QuestionStats:
-    task_id: str
-    outcomes: list[int] = field(default_factory=list)   # 1 = solved, 0 = not
-
-    def observe(self, solved: bool) -> None:
-        self.outcomes.append(1 if solved else 0)
-        if len(self.outcomes) > WINDOW:
-            del self.outcomes[: len(self.outcomes) - WINDOW]
-
-    @property
-    def observations(self) -> int:
-        return len(self.outcomes)
-
-    @property
-    def pass_rate(self) -> float:
-        if not self.outcomes:
-            return 0.0
-        return sum(self.outcomes) / len(self.outcomes)
-
-    @property
-    def active(self) -> bool:
-        """Whether this question can still produce a gradient."""
-        if self.observations < MIN_OBSERVATIONS:
-            return True
-        return ACTIVE_LOW < self.pass_rate < ACTIVE_HIGH
+    pool: str = "active"
+    due: int = 0
+    last_draw: int = 0
+    delay: int = 0
+    easy_streak: int = 0
+    pass_rate: float | None = None
 
 
 class CurriculumPool:
-    """The training pool, with per-question pass-rate estimates."""
+    """Schedule cooldowns in optimizer updates, quotas in question slots."""
 
-    def __init__(self, task_ids: list[str]):
-        self._stats: dict[str, QuestionStats] = {
-            task_id: QuestionStats(task_id) for task_id in task_ids
-        }
+    def __init__(self, task_ids: list[str], config: CurriculumConfig | None = None):
+        self.config = config or CurriculumConfig()
+        self._stats = {task_id: QuestionStats() for task_id in task_ids}
+        self.updates = 0
+        self._round = 0
+        self._easy_slots = 0
+        self._credit = Fraction(0)
+        self._ratio = Fraction(str(self.config.replay_ratio))
+        self.forced_probe = False
 
     def __len__(self) -> int:
         return len(self._stats)
 
-    def observe_group(self, task_id: str, rewards: list[float], threshold: float = 1.0) -> None:
-        """Record one group's outcomes for a question."""
-        stats = self._stats.get(task_id)
-        if stats is None:
-            stats = self._stats[task_id] = QuestionStats(task_id)
-        for reward in rewards:
-            stats.observe(reward >= threshold)
+    def status(self, task_id: str) -> str:
+        return self._stats[task_id].pool
 
     def active_ids(self) -> list[str]:
-        return [task_id for task_id, s in self._stats.items() if s.active]
+        return [key for key, s in self._stats.items() if s.pool == "active"]
 
     def retired_ids(self) -> list[str]:
-        return [task_id for task_id, s in self._stats.items() if not s.active]
+        return [key for key, s in self._stats.items() if s.pool != "active"]
+
+    def observe_group(self, task_id: str, outcomes: list[bool], *,
+                      expected: int, has_signal: bool | None) -> None:
+        """Use verifier correctness for difficulty and actual keep flags for signal.
+
+        Unknown signal means packing lost samples. A partial group can prove
+        success on a hard question, but never proves all-wrong or mastery.
+        """
+        s = self._stats[task_id]
+        cfg = self.config
+        if len(outcomes) != expected or not outcomes:
+            s.easy_streak = 0
+            if s.pool == "hard" and any(outcomes):
+                s.pool, s.delay = "active", 0
+            elif s.pool == "easy" and (False in outcomes or has_signal is True):
+                s.pool = "active"
+            elif s.pool != "active":
+                # Requeue behind other due questions after a failed request.
+                s.due = max(self.updates, s.due)
+            return
+
+        s.pass_rate = sum(outcomes) / len(outcomes)
+        if not any(outcomes):
+            s.pool = "hard"
+            s.easy_streak = 0
+            s.delay = min(cfg.max_cooldown, 2 * s.delay) if s.delay else cfg.cooldown
+            s.due = self.updates + s.delay
+            return
+
+        s.delay = 0
+        if s.pool == "hard" or not all(outcomes) or has_signal is True:
+            s.pool, s.easy_streak = "active", 0
+        elif has_signal is False:
+            s.easy_streak += 1
+            if s.easy_streak >= cfg.easy_patience:
+                s.pool = "easy"
+                s.due = self.updates + cfg.easy_cooldown
+        else:
+            s.easy_streak = 0
+            if s.pool == "easy":
+                s.due = max(self.updates, s.due)
 
     def sample(self, n: int, rng) -> list[str]:
-        """`n` question ids to roll out next, drawn from the active pool.
+        """Prefer overdue hard questions. Recheck at most one due easy question.
 
-        Falls back to the whole pool when the active set has collapsed — an
-        empty batch would stall the run, and a collapsed pool is a signal to
-        report rather than a reason to stop.
+        Carry fractional slots (4 questions at 10% earns 4 slots per 10 rounds).
+        Unused whole slots go to active questions, never a catch-up burst.
         """
-        pool = self.active_ids() or list(self._stats)
-        if n >= len(pool):
-            return list(pool)
-        return rng.sample(pool, n)
+        if n < 1:
+            raise ValueError("每轮至少抽取一道题")
+        self._round += 1
+        self.forced_probe = False
+        n = min(n, len(self))
+        active = self.active_ids()
+        waiting = [key for key in self.retired_ids()
+                   if self._ratio or self.status(key) == "easy"]
+        due = [key for key in waiting if self._stats[key].due <= self.updates]
+        due.sort(key=lambda key: (self._stats[key].due, self._stats[key].last_draw))
+        hard = [key for key in due if self.status(key) == "hard"]
+        easy = [key for key in due if self.status(key) == "easy"]
+
+        quota, self._credit = divmod(self._credit + n * self._ratio, 1)
+        chosen = hard[:quota]
+        # Reserve one easy probe per 100 slots, carrying a collision with
+        # a hard replay into the next round with room.
+        self._easy_slots += n
+        if self._easy_slots >= 100:
+            if not easy:
+                self._easy_slots %= 100
+            elif len(chosen) < n:
+                chosen.append(easy[0])
+                self._easy_slots -= 100
+            else:
+                self._easy_slots = 100
+        chosen.extend(rng.sample(active, min(len(active), n - len(chosen))))
+        # With too few active questions, fill from already eligible IDs only.
+        if len(chosen) < n:
+            taken = set(chosen)
+            chosen.extend([key for key in due if key not in taken][:n - len(chosen)])
+        if not chosen and waiting:
+            # With no updates the clock cannot advance. Probe just one ID,
+            # rotating through the least recently tried questions.
+            self.forced_probe = True
+            chosen = [min(waiting, key=lambda key: (self._stats[key].last_draw,
+                                                     self._stats[key].due))]
+        for key in chosen:
+            self._stats[key].last_draw = self._round
+        rng.shuffle(chosen)
+        return chosen
 
     def summary(self) -> dict:
-        judged = [s for s in self._stats.values() if s.observations >= MIN_OBSERVATIONS]
-        active = self.active_ids()
+        judged = [s.pass_rate for s in self._stats.values() if s.pass_rate is not None]
+        hard = [s for s in self._stats.values() if s.pool == "hard"]
+        easy = sum(s.pool == "easy" for s in self._stats.values())
         return {
-            "pool": len(self._stats),
-            "active": len(active),
-            "retired": len(self._stats) - len(active),
+            "pool": len(self),
+            "active": len(self) - len(hard) - easy,
+            "retired": len(hard) + easy,
             "judged": len(judged),
-            "too_easy": sum(1 for s in judged if s.pass_rate >= ACTIVE_HIGH),
-            "too_hard": sum(1 for s in judged if s.pass_rate <= ACTIVE_LOW),
-            "mean_pass_rate": (
-                round(sum(s.pass_rate for s in judged) / len(judged), 4) if judged else 0.0
-            ),
+            "too_easy": easy,
+            "too_hard": len(hard),
+            "hard_due": sum(s.due <= self.updates for s in hard),
+            "updates": self.updates,
+            "mean_pass_rate": round(sum(judged) / len(judged), 4) if judged else 0.0,
         }

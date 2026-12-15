@@ -1189,7 +1189,7 @@ async def check_one_rollout() -> str:
 # ── driver ────────────────────────────────────────────────────────
 
 async def main() -> int:
-    parser = argparse.ArgumentParser(description="天启·深研场 RL 自检")
+    parser = argparse.ArgumentParser(description="PolyMe·深研场 RL 自检")
     parser.add_argument("--offline", action="store_true", help="跳过真实 provider 调用")
     parser.add_argument("--trace", action="store_true", help="失败时打印完整堆栈")
     args = parser.parse_args()

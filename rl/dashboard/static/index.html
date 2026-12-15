@@ -1,9 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PolyMe RL Lab</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
 <main class="shell">
   <header class="topbar">
     <div>
       <p class="eyebrow">DEEP RESEARCH TRAINING</p>
-      <h1>Apocalypse RL Lab</h1>
-      <p class="subtitle">Live GRPO telemetry from the append-only metrics log.</p>
+      <h1>PolyMe RL Lab</h1>
+      <p class="subtitle">HotpotQA · Qwen3-8B · Agentic RL</p>
     </div>
     <div class="topbar-actions">
       <span id="status" class="status"><span></span>Waiting for metrics</span>
@@ -11,10 +20,19 @@
     </div>
   </header>
 
+  <section id="pipeline" class="panel" hidden>
+    <p class="kicker">PIPELINE · 训练流水线</p>
+    <h2 id="phase"></h2>
+    <p id="detail" class="subtitle"></p>
+    <div id="milestones"></div>
+    <div id="scores" class="stats"></div>
+    <p id="sft-progress" class="subtitle"></p>
+    <p id="heartbeat" class="subtitle"></p>
+  </section>
   <section class="stats" aria-label="Latest metrics">
     <article><p>Step</p><strong id="step">—</strong><small id="adapter">No checkpoint yet</small></article>
     <article><p>Mean reward</p><strong id="reward">—</strong><small>Current rollout batch</small></article>
-    <article><p>Train pass@1</p><strong id="train-pass">—</strong><small>Active curriculum sample</small></article>
+    <article><p>Train pass@1</p><strong id="train-pass">—</strong><small>Training sample, including replay</small></article>
     <article class="accent"><p>Fixed dev pass@1</p><strong id="dev-pass">—</strong><small id="dev-note">Awaiting evaluation</small></article>
   </section>
 
@@ -46,9 +64,10 @@
     </article>
 
     <article class="panel">
-      <div class="panel-head"><div><p class="kicker">CURRICULUM</p><h2>Useful signal</h2></div></div>
+      <div class="panel-head"><div><p class="kicker">CURRICULUM</p><h2>Question pools</h2></div></div>
       <div id="curriculum-chart" class="chart"></div>
-      <div class="legend footer"><span class="s2">Active questions</span><span class="danger">Degenerate groups</span></div>
+      <div class="legend footer"><span class="s2">Active</span><span class="s3">Hard</span><span class="s4">Easy</span></div>
+      <p id="replay-note" class="footer"></p>
     </article>
 
     <article class="panel">
@@ -65,3 +84,4 @@
   <p id="error" class="error" role="alert"></p>
 </main>
 <script src="/app.js"></script>
+</body></html>

@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:                      # annotations only; see the note below
     from rl.rollout.trajectory import Trajectory
+    from rl.train.gigpo import Turn
 
 # `Trajectory`, `ToolRegistry` and `template` are imported lazily inside the
 # functions that need them, because
@@ -52,6 +53,7 @@ class Sample:
     mask: list[int]
     reward: float
     logp_old: list[float] = field(default_factory=list)
+    turns: list["Turn"] = field(default_factory=list)
 
     def __len__(self) -> int:
         return len(self.token_ids)
@@ -103,87 +105,78 @@ class Batch:
         )
 
 
-def to_sample(trajectory: "Trajectory", tools: list[dict] | None = None) -> Sample | None:
+def to_sample(trajectory: "Trajectory", tools: list[dict] | None = None,
+              *, capture_turns: bool = False) -> Sample | None:
     """Tokenise one trajectory. Returns None when it cannot be trained on."""
     from rl.env import template
 
     if not trajectory.ok:
         return None
 
-    packed = template.pack(trajectory.session_events(), tools)
+    events = trajectory.session_events()
+    packed = template.pack(events, tools)
     if not packed.segments:
         # No assistant span — nothing the policy produced, nothing to learn from.
         return None
     if len(packed.token_ids) > MAX_SEQUENCE_TOKENS:
         return None
 
-    old = _place_logprobs(packed, trajectory.sampled)
-    if trajectory.sampled and not old:
-        # A live rollout with incomplete prompt/log-prob alignment is not a
-        # valid on-policy sample. Do not turn it into a ratio=1 fallback.
-        return None
     mask = list(packed.mask)
-    if old:
-        # vLLM may omit the stop token's log-probability. A zero placeholder
-        # must never enter the GRPO ratio as if it were a sampled log-prob.
-        # SFT trajectories have no recorded log-probs and still train EOS.
-        mask = [active if (not active or old[i] != 0.0) else 0
-                for i, active in enumerate(mask)]
+    old = _place_logprobs(packed, trajectory.sampled, mask=mask)
+    if trajectory.sampled and not old:
+        return None
     if not any(mask[1:]):
         return None
+    turns = []
+    if capture_turns:
+        from harness.session.projection import derive_messages
+        from rl.train.gigpo import locate_turns
+
+        turns = locate_turns(derive_messages(events, ""), packed.segments)
     return Sample(
         task_id=trajectory.task_id,
         token_ids=packed.token_ids,
         mask=mask,
         reward=float(trajectory.reward.get("total") or 0.0),
         logp_old=old,
+        turns=turns,
     )
 
 
-def _place_logprobs(packed, sampled: list) -> list[float]:
-    """Lay the sampler's recorded log-probs onto the full packed sequence.
+def _place_logprobs(packed, sampled: list, *, mask=None) -> list[float]:
+    """Match the prompt AND sampled targets. Only a final EOS may lack a logp.
 
-    Each record carries the `prompt_token_ids` its generation was conditioned
-    on, and an assistant span's prompt is exactly `token_ids[:span.start]` — so
-    records are matched to spans **by that prefix**, not by position. Position
-    is unusable: concurrent rollouts finish out of order.
-
-    A span with no matching record is left at zero and the whole vector is
-    dropped, so `PolicyModel._sampler_logprobs` recomputes with a frozen pass
-    (ratio exactly 1 for that sample). That is the honest fallback — it makes
-    the sample behave like a first on-policy step instead of pairing it with
-    some other generation's numbers, which would be silent and wrong.
+    Tool parsing and JSON re-serialization can change the completion even
+    when its prompt still matches. Reject such trajectories before grouping.
+    Track absent EOS explicitly since zero is a valid sampled log-probability.
     """
-    if not sampled or not packed.segments:
+    if not sampled or len(sampled) != len(packed.segments):
         return []
-
-    by_prompt = {
-        tuple(record.get("prompt_token_ids") or ()): record
-        for record in sampled
-    }
+    by_prompt = {tuple(r.get("prompt_token_ids") or ()): r for r in sampled}
     logp = [0.0] * len(packed.token_ids)
-    matched = 0
     for span in packed.segments:
-        record = by_prompt.get(tuple(packed.token_ids[: span.start]))
+        record = by_prompt.get(tuple(packed.token_ids[:span.start]))
         if record is None:
-            continue
-        # `logp_old[t]` is the log-prob *of* token t, and a span holds exactly
-        # the completion's tokens, so they line up one-for-one from span.start.
-        for offset, value in enumerate(record.get("logp_old") or []):
-            position = span.start + offset
-            if position < span.end:
-                logp[position] = float(value)
-        matched += 1
-
-    # Partial coverage is not usable: a ratio of 1 on some spans and a real
-    # ratio on others within one sequence weights them incomparably.
-    return logp if matched == len(packed.segments) else []
+            return []
+        targets = packed.token_ids[span.start:span.end]
+        ids = record.get("completion_token_ids") or []
+        values = record.get("logp_old") or []
+        if not values or (ids != targets and ids != targets[:-1]):
+            return []
+        if len(values) > len(ids) or len(values) < len(targets) - 1:
+            return []
+        if len(values) < len(targets) and mask is not None:
+            mask[span.end - 1] = 0
+        logp[span.start:span.start + len(values)] = [float(v) for v in values]
+    return logp
 
 
 def build_batches(
     trajectories: list["Trajectory"],
     batch_size: int = 8,
     tools: list[dict] | None = None,
+    *,
+    capture_turns: bool = False,
 ) -> list[Batch]:
     """Tokenise and group trajectories into batches.
 
@@ -200,7 +193,8 @@ def build_batches(
 
     by_task: dict[str, list[Sample]] = {}
     for trajectory in trajectories:
-        sample = to_sample(trajectory, tools)
+        sample = (to_sample(trajectory, tools, capture_turns=True) if capture_turns
+                  else to_sample(trajectory, tools))
         if sample is not None:
             by_task.setdefault(sample.task_id, []).append(sample)
 

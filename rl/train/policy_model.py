@@ -7,11 +7,7 @@ requires a card.
 
 Two decisions here are the ones worth understanding.
 
-**The reference model for the KL term is this same model with the adapter
-switched off.** `peft` exposes `disable_adapter()` as a context manager, and
-LoRA leaves the base weights untouched, so the reference policy is already in
-memory. Loading a second frozen copy would double the weights in VRAM for
-nothing — on a 24 GB card that is the difference between fitting and not.
+KL uses the shared base, optionally with a separate frozen SFT adapter.
 
 **Gradient accumulation is over tokens, not batches.** The loss divides by the
 number of unmasked tokens in the batch, and batches here are ragged (1,800 to
@@ -21,8 +17,10 @@ the bias `grpo.masked_token_loss` avoids inside a batch. So accumulation sums
 weighted losses and divides once, at the end.
 """
 import logging
+import math
 import os
 import inspect
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -88,7 +86,7 @@ class PolicyModel:
     """A LoRA-wrapped causal LM with GRPO and SFT steps."""
 
     def __init__(self, config: ModelConfig | None = None, tokenizer=None,
-                 accelerator=None, adapter: str = ""):
+                 accelerator=None, adapter: str = "", reference_adapter: str = ""):
         import torch
         from peft import LoraConfig, PeftModel, get_peft_model
         from transformers import AutoModelForCausalLM
@@ -124,6 +122,12 @@ class PolicyModel:
         )
         self.model = (PeftModel.from_pretrained(base, adapter, is_trainable=True)
                       if adapter else get_peft_model(base, lora_config))
+        self.reference_adapter = reference_adapter
+        if reference_adapter:
+            self.model.load_adapter(reference_adapter, "sft_ref", is_trainable=False)
+            self.model.set_adapter("default")
+            if any(p.requires_grad for n, p in self.model.named_parameters() if ".sft_ref." in n):
+                raise RuntimeError("SFT reference must stay frozen")
         if accelerator is None:
             self.model.to(cfg.device)
         if accelerator is None or accelerator.is_main_process:
@@ -153,17 +157,24 @@ class PolicyModel:
             kwargs["logits_to_keep"] = positions
         return self.model(**kwargs).logits
 
-    def _reference_logprobs(self, input_ids, attention_mask, positions=None):
-        """Token-aligned log-probs from the base model, adapter disabled.
+    @contextmanager
+    def _reference_policy(self):
+        raw = self.accelerator.unwrap_model(self.model) if self.accelerator else self.model
+        if not self.reference_adapter:
+            with raw.disable_adapter():
+                yield
+            return
+        try:
+            raw.set_adapter("sft_ref", inference_mode=True)
+            yield
+        finally:
+            raw.set_adapter("default")
 
-        No second copy of the weights: LoRA leaves the base intact, so turning
-        the adapter off *is* the reference policy. Under `no_grad` because
-        nothing here is trained.
-        """
+    def _reference_logprobs(self, input_ids, attention_mask, positions=None):
+        """Token-aligned log-probs from the frozen reference."""
         from rl.train import grpo
 
-        raw = (self.accelerator.unwrap_model(self.model) if self.accelerator else self.model)
-        with self.torch.no_grad(), raw.disable_adapter():
+        with self.torch.no_grad(), self._reference_policy():
             logits = self._logits(input_ids, attention_mask, positions)
             if positions is not None and self.sparse_logits:
                 return grpo.selected_logprobs(logits, input_ids, positions)
@@ -178,7 +189,7 @@ class PolicyModel:
         capture them); it makes the ratio exactly 1 for those, so they behave
         like a first on-policy step rather than producing a garbage ratio.
         """
-        if recorded is not None and recorded.abs().sum() > 0:
+        if recorded is not None:
             return recorded
         with self.torch.no_grad():
             from rl.train import grpo
@@ -194,9 +205,19 @@ class PolicyModel:
     def grpo_step(self, batch, advantages: list[float], keep: list[bool],
                   grpo_config=None) -> dict:
         """One optimiser step over `batch`. Returns metrics."""
+        return self._policy_step(batch, advantages, keep, grpo_config)
+
+    def gigpo_step(self, batch, advantages: list[list[float]], keep: list[bool],
+                   grpo_config=None) -> dict:
+        """Use the same optimiser and token reduction with step advantages."""
+        return self._policy_step(batch, advantages, keep, grpo_config, per_token=True)
+
+    def _policy_step(self, batch, advantages, keep, grpo_config, *, per_token=False) -> dict:
         import torch
 
         from rl.train import grpo
+        if per_token:
+            from rl.train import gigpo
 
         cfg = grpo_config or grpo.GRPOConfig()
         samples = [s for s, k in zip(batch.samples, keep) if k]
@@ -214,20 +235,35 @@ class PolicyModel:
         accumulated = {"loss": 0.0, "kl": 0.0, "entropy": 0.0,
                        "clip": 0.0, "ratio": 0.0}
 
+        from rl.train.distributed import local_microbatches
+        world = self.accelerator.num_processes if self.accelerator else 1
+        rank = self.accelerator.process_index if self.accelerator else 0
         step = self.config.micro_batch_size
-        for start in range(0, len(samples), step):
-            chunk = samples[start:start + step]
-            chunk_adv = kept_adv[start:start + step]
+        # All ranks must agree on the extra forward for offline fixtures.
+        has_old = [bool(s.logp_old) for s in samples]
+        if any(has_old) and not all(has_old):
+            raise ValueError("不能混用带有和缺失 logp_old 的轨迹")
+        for indices, padding in local_microbatches(len(samples), step, rank, world):
+            chunk = [samples[i] for i in indices]
+            chunk_adv = [kept_adv[i] for i in indices]
             ids, mask, logp_recorded = self._to_tensors(chunk)
             attention = (ids != self.pad_token_id).long()
+            if per_token:
+                if any(len(values) != len(sample) for values, sample in zip(chunk_adv, chunk)):
+                    raise ValueError("GiGPO advantage 与 token 序列长度不匹配")
+                chunk_adv = [values + [0.0] * (ids.size(1) - len(values)) for values in chunk_adv]
             adv = torch.tensor(chunk_adv, dtype=torch.float, device=ids.device)
             positions = grpo.selected_positions(mask) if self.sparse_logits else None
 
-            logp_old = self._sampler_logprobs(ids, attention, logp_recorded, positions)
+            logp_old = self._sampler_logprobs(
+                ids, attention, logp_recorded if has_old[0] else None, positions)
             ref_logp = self._reference_logprobs(ids, attention, positions) if cfg.kl_coef else None
 
             logits = self._logits(ids, attention, positions)
-            if positions is not None:
+            if per_token:
+                loss, micro = gigpo.token_loss(
+                    logits, ids, mask, adv, logp_old, ref_logp, cfg, positions)
+            elif positions is not None:
                 loss, micro = grpo.selected_token_loss(
                     logits, ids, mask, positions, adv, logp_old, ref_logp, cfg)
             else:
@@ -236,14 +272,16 @@ class PolicyModel:
 
             # Re-weight: `masked_token_loss` divided by *this* micro-batch's
             # tokens, but the step's denominator is every token in the step.
-            micro_tokens = float(mask[:, 1:].sum().item()) or 1.0
-            weighted_loss = loss * (micro_tokens / total_tokens)
+            # FSDP averages rank gradients. The denominator already covers
+            # every rank, so compensate once here, never in logged metrics.
+            micro_tokens = 0 if padding else sum(sum(s.mask[1:]) for s in chunk)
+            share = micro_tokens / total_tokens
+            weighted_loss = loss * (world * share)
             if self.accelerator:
                 self.accelerator.backward(weighted_loss)
             else:
                 weighted_loss.backward()
 
-            share = micro_tokens / total_tokens
             accumulated["loss"] += float(micro["loss"]) * share
             accumulated["kl"] += float(micro.get("kl", 0.0)) * share
             accumulated["clip"] += float(micro["clip_fraction"]) * share
@@ -258,8 +296,14 @@ class PolicyModel:
         grad_norm = (self.accelerator.clip_grad_norm_(trainable, self.config.max_grad_norm)
                      if self.accelerator else
                      torch.nn.utils.clip_grad_norm_(trainable, self.config.max_grad_norm))
+        if not math.isfinite(float(grad_norm)):
+            raise FloatingPointError("梯度范数非有限，停止更新和发布 adapter")
         self.optimizer.step()
 
+        if world > 1:
+            values = torch.tensor(list(accumulated.values()), dtype=torch.float64, device=self.device)
+            totals = self.accelerator.reduce(values, reduction="sum")
+            accumulated = dict(zip(accumulated, totals.tolist()))
         stats.loss = accumulated["loss"]
         stats.kl = accumulated["kl"]
         stats.entropy = accumulated["entropy"]
@@ -285,9 +329,12 @@ class PolicyModel:
         total_tokens = sum(sum(s.mask[1:]) for s in samples) or 1
         accumulated = 0.0
 
+        from rl.train.distributed import local_microbatches
+        world = self.accelerator.num_processes if self.accelerator else 1
+        rank = self.accelerator.process_index if self.accelerator else 0
         step = self.config.micro_batch_size
-        for start in range(0, len(samples), step):
-            chunk = samples[start:start + step]
+        for indices, padding in local_microbatches(len(samples), step, rank, world):
+            chunk = [samples[i] for i in indices]
             ids, mask, _ = self._to_tensors(chunk)
             attention = (ids != self.pad_token_id).long()
             positions = grpo.selected_positions(mask) if self.sparse_logits else None
@@ -295,21 +342,26 @@ class PolicyModel:
             loss = (grpo.selected_cross_entropy(logits, ids, mask, positions)
                     if positions is not None else grpo.masked_cross_entropy(logits, ids, mask))
 
-            micro_tokens = float(mask[:, 1:].sum().item()) or 1.0
-            weighted_loss = loss * (micro_tokens / total_tokens)
+            micro_tokens = 0 if padding else sum(sum(s.mask[1:]) for s in chunk)
+            weighted_loss = loss * (world * micro_tokens / total_tokens)
             if self.accelerator:
                 self.accelerator.backward(weighted_loss)
             else:
                 weighted_loss.backward()
-            accumulated += float(loss) * (micro_tokens / total_tokens)
+            accumulated += float(loss.detach()) * (micro_tokens / total_tokens)
             del logits, loss
 
         trainable = [p for p in self.model.parameters() if p.requires_grad]
         grad_norm = (self.accelerator.clip_grad_norm_(trainable, self.config.max_grad_norm)
                      if self.accelerator else
                      torch.nn.utils.clip_grad_norm_(trainable, self.config.max_grad_norm))
+        if not math.isfinite(float(grad_norm)):
+            raise FloatingPointError("SFT 梯度范数非有限，停止更新")
         self.optimizer.step()
 
+        if world > 1:
+            accumulated = self.accelerator.reduce(
+                torch.tensor(accumulated, device=self.device), reduction="sum").item()
         stats.loss = accumulated
         stats.grad_norm = float(grad_norm)
         stats.trainable_tokens = int(total_tokens)
@@ -339,7 +391,7 @@ class PolicyModel:
     def save_adapter(self, path: str) -> str:
         if self.accelerator is None:
             os.makedirs(path, exist_ok=True)
-            self.model.save_pretrained(path)
+            self.model.save_pretrained(path, selected_adapters=["default"])
             if self.tokenizer is not None:
                 self.tokenizer.save_pretrained(path)
             return path
@@ -350,7 +402,7 @@ class PolicyModel:
         adapter_state = {}
         with self.torch.no_grad():
             for name, param in raw.named_parameters():
-                if "lora_" not in name:
+                if "lora_" not in name or ".sft_ref." in name:
                     continue
                 full = param.full_tensor() if hasattr(param, "full_tensor") else param
                 if self.accelerator.is_main_process:
@@ -359,7 +411,7 @@ class PolicyModel:
             if not adapter_state:
                 raise RuntimeError("FSDP2 未汇集到 LoRA 参数，拒绝发布空 adapter")
             os.makedirs(path, exist_ok=True)
-            raw.save_pretrained(path, state_dict=adapter_state)
+            raw.save_pretrained(path, state_dict=adapter_state, selected_adapters=["default"])
             if self.tokenizer is not None:
                 self.tokenizer.save_pretrained(path)
 

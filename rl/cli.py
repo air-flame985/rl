@@ -532,7 +532,7 @@ def main() -> int:
     # httpx logs one INFO line per request; a 500-episode rollout makes several
     # thousand of them and buries the actual report.
     logging.getLogger("httpx").setLevel(logging.WARNING)
-    parser = argparse.ArgumentParser(prog="rl.cli", description="天启·深研场 RL 工作台")
+    parser = argparse.ArgumentParser(prog="rl.cli", description="PolyMe·深研场 RL 工作台")
     sub = parser.add_subparsers(dest="group", required=True)
 
     corpus = sub.add_parser("corpus", help="语料构建与校验").add_subparsers(dest="action", required=True)

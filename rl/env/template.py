@@ -177,6 +177,7 @@ class Segment:
 
     start: int
     end: int
+    message_index: int = field(default=-1, compare=False, repr=False)
 
     def __len__(self) -> int:
         return self.end - self.start
@@ -264,7 +265,7 @@ def pack(log: list[SessionEvent], tools: list[dict] | None = None,
             continue
         for pos in range(start, end):
             mask[pos] = 1
-        segments.append(Segment(start, end))
+        segments.append(Segment(start, end, message_index=i))
 
     return Packed(token_ids=full, mask=mask, segments=segments,
                   template_sha256=template_sha256())

@@ -56,10 +56,14 @@ class Hooks:
     def forward_backward(self, batch, advantages, keep) -> dict:
         return self.model.grpo_step(batch, advantages, keep, self.grpo_config)
 
-    def publish(self, step: int) -> str:
-        from rl.train.lora_serve import adapter_dir, adapter_name
+    def checkpoint_path(self, step: int) -> str:
+        from rl.train.lora_serve import adapter_dir
+        return adapter_dir(self.adapter_root, step)
 
-        path = adapter_dir(self.adapter_root, step)
+    def publish(self, step: int) -> str:
+        from rl.train.lora_serve import adapter_name
+
+        self.last_path = path = self.checkpoint_path(step)
         self.model.save_adapter(path)
         name = adapter_name(step)
         from rl.train.distributed import from_main
@@ -87,6 +91,9 @@ def build_rollout(tasks_by_id, policy_factory, stamp, concurrency: int,
                 chosen, policy_factory, stamp, concurrency=concurrency,
                 group_size=group_size, schedule="refill", progress_every=0,
             ))
+            if not any(t.ok for t in trajectories):
+                detail = trajectories[0].error if trajectories else "未收到轨迹"
+                raise RuntimeError(f"整轮 rollout 失败，停止训练。首条错误为 {detail}")
             return trajectories
 
         return from_main(accelerator, collect)
@@ -106,15 +113,16 @@ def make_evaluator(args, stamp, policy_factory):
         dev = random.Random(0).sample(dev, min(args.eval_n, len(dev)))
 
     def evaluate(step: int) -> dict:
-        llm = policy_factory(temperature=0.0)
         trajectories, _ = asyncio.run(engine.run_many(
-            dev, engine.shared(llm), stamp, concurrency=args.concurrency,
+            dev, lambda: policy_factory(temperature=0.0), stamp, concurrency=args.concurrency,
             group_size=1, schedule="refill", progress_every=0,
         ))
         ok = [t for t in trajectories if t.ok]
-        n = max(len(ok), 1)
+        # Failed episodes count against the same fixed denominator as run_policy.
+        n = max(len(dev), 1)
         return {
-            "n": len(ok),
+            "n": len(dev),
+            "errors": len(dev) - len(ok),
             "pass@1": round(sum(1 for t in ok if t.reward.get("correct")) / n, 4),
             "mean_reward": round(sum(float(t.reward.get("total") or 0.0) for t in ok) / n, 4),
             "format_valid": round(sum(1 for t in ok if t.reward.get("format_valid")) / n, 4),
@@ -131,7 +139,13 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
-    p = argparse.ArgumentParser(description="GRPO 训练")
+    from rl.train.curriculum import CurriculumConfig
+
+    p = argparse.ArgumentParser(description="Agentic RL 训练（默认 GRPO，可选 GiGPO 对照）")
+    p.add_argument("--adv-estimator", choices=("grpo", "gigpo"), default="grpo")
+    p.add_argument("--gigpo-skip-initial", action="store_true", help="首轮只用轨迹级优势")
+    p.add_argument("--gigpo-gamma", type=float, default=0.95, help="GiGPO 步骤级回报折扣")
+    p.add_argument("--gigpo-step-weight", type=float, default=1.0, help="GiGPO 步骤级 advantage 权重")
     p.add_argument("--base", default="Qwen/Qwen2.5-1.5B-Instruct")
     p.add_argument("--template-family", choices=("qwen2.5", "qwen3"), default=None,
                    help="本地模型路径不含 Qwen 版本时指定")
@@ -140,13 +154,17 @@ def main() -> int:
     p.add_argument("--rollout-gpus", default="", help="本机 vLLM 使用的物理 GPU ID 列表")
     p.add_argument("--vllm-tp", type=int, default=0, help="vLLM tensor parallel 数，用于启动前校验")
     p.add_argument("--steps", type=int, default=500)
+    p.add_argument("--snapshot-every", type=int, default=0)
+    p.add_argument("--resume-snapshot")
     p.add_argument("--questions-per-step", type=int, default=8)
     p.add_argument("-G", "--group-size", type=int, default=8)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--micro-batch-size", type=int, default=1)
     p.add_argument("--concurrency", type=int, default=16)
+    p.add_argument("--top-p", type=float, default=0.95)
     p.add_argument("--lr", type=float, default=1e-6)
     p.add_argument("--kl-coef", type=float, default=0.02)
+    p.add_argument("--reference-adapter", default="", help="冻结的 KL 参考 LoRA，默认使用基模")
     p.add_argument("--clip-eps", type=float, default=0.2)
     p.add_argument("--max-tokens", type=int, default=1024)
     p.add_argument("--device", default="cuda")
@@ -154,13 +172,49 @@ def main() -> int:
     p.add_argument("--eval-n", type=int, default=100)
     p.add_argument("--save-every", type=int, default=1)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--replay-ratio", type=float, default=CurriculumConfig.replay_ratio,
+                   help="分给到期困难题的题目比例，0 关闭困难题回放")
+    p.add_argument("--replay-cooldown", type=int, default=CurriculumConfig.cooldown,
+                   help="首次全错后等待的优化器更新次数")
+    p.add_argument("--replay-max-cooldown", type=int, default=CurriculumConfig.max_cooldown)
+    p.add_argument("--easy-patience", type=int, default=CurriculumConfig.easy_patience,
+                   help="连续全对且无优势信号的组数")
+    p.add_argument("--easy-cooldown", type=int, default=CurriculumConfig.easy_cooldown,
+                   help="简单题复查前等待的优化器更新次数")
     p.add_argument("--split", default="train")
     p.add_argument("--splits-dir", default=os.path.join(REPO_ROOT, "rl/data/splits"))
-    p.add_argument("--adapter-root", default=os.path.join(REPO_ROOT, "rl/data/adapters/grpo"))
-    p.add_argument("--metrics", default=os.path.join(REPO_ROOT, "rl/data/metrics/grpo.jsonl"))
+    p.add_argument("--rolling-adapters", action="store_true",
+                   help="交替写入两个临时 LoRA 目录，另保留每 100 轮的权重")
+    p.add_argument("--adapter-root", help="默认 rl/data/adapters/<adv-estimator>")
+    p.add_argument("--metrics", help="默认 rl/data/metrics/<adv-estimator>.jsonl")
     p.add_argument("--smoke", action="store_true",
                    help="2 题 · G=2 · 1 步 · 每步都换权重与评测，用来验证全链路")
     args = p.parse_args()
+    try:
+        curriculum = CurriculumConfig(
+            replay_ratio=args.replay_ratio, cooldown=args.replay_cooldown,
+            max_cooldown=args.replay_max_cooldown,
+            easy_patience=args.easy_patience, easy_cooldown=args.easy_cooldown,
+        )
+    except ValueError as exc:
+        p.error(str(exc))
+    gigpo_config = None
+    if args.adv_estimator == "gigpo":
+        from rl.train.gigpo import Config
+
+        try:
+            gigpo_config = Config(gamma=args.gigpo_gamma, step_weight=args.gigpo_step_weight,
+                                  skip_initial=args.gigpo_skip_initial)
+        except ValueError as exc:
+            p.error(str(exc))
+    if args.adapter_root is None:
+        args.adapter_root = os.path.join(REPO_ROOT, "rl/data/adapters", args.adv_estimator)
+    if args.metrics is None:
+        args.metrics = os.path.join(REPO_ROOT, "rl/data/metrics", f"{args.adv_estimator}.jsonl")
+    if min(args.batch_size, args.micro_batch_size, args.questions_per_step, args.group_size, args.concurrency) < 1:
+        p.error("批大小、题数和并发数必须为正")
+    if not 0 < args.top_p <= 1:
+        p.error("--top-p 须在 (0, 1] 内")
     if args.save_every != 1:
         p.error("agentic GRPO 每轮采样前必须发布最新策略；--save-every 只能是 1")
 
@@ -199,6 +253,7 @@ def main() -> int:
     device_info = preflight.describe_device(train_device)
     if main_rank:
         print(f"设备：{device_info}")
+        print(f"课程配置：{curriculum}")
     hint = preflight.warn_if_no_nvidia_smi()
     if hint and main_rank:
         print(f"  ⚠ {hint}")
@@ -236,15 +291,27 @@ def main() -> int:
     def policy_factory(temperature: float = 1.0):
         return PolicyAdapter(
             args.vllm, served_name["name"],
-            max_tokens=args.max_tokens, temperature=temperature, top_p=0.95,
+            max_tokens=args.max_tokens, temperature=temperature, top_p=args.top_p,
         )
 
+    snapshot = None
+    if args.snapshot_every or args.resume_snapshot:
+        if not args.rolling_adapters or args.save_every != 1 or args.snapshot_every < 1 or not args.adapter:
+            raise ValueError("训练快照需要初始 adapter、滚动发布、每轮发布和正数快照间隔")
+        from rl.train.training_snapshot import Snapshot
+        snapshot = Snapshot(args, accelerator)
+        if args.resume_snapshot:
+            args.adapter = os.path.join(args.resume_snapshot, "adapter")
     model = PolicyModel(ModelConfig(
         model_name=args.base, learning_rate=args.lr, device=train_device,
         micro_batch_size=args.micro_batch_size,
-    ), accelerator=accelerator, adapter=args.adapter)
+    ), accelerator=accelerator, adapter=args.adapter, reference_adapter=args.reference_adapter)
+    if main_rank:
+        print("KL reference", args.reference_adapter or args.base, "coefficient", args.kl_coef, flush=True)
     if args.adapter:
-        initial_name = "policy-step-000000"
+        initial_name = snapshot.name if snapshot else "policy-step-000000"
+        if snapshot:
+            snapshot.optimizer = model.optimizer
         distributed.from_main(accelerator, lambda: server.load(initial_name, args.adapter))
         served_name["name"] = initial_name
         if main_rank:
@@ -253,10 +320,32 @@ def main() -> int:
     evaluate = make_evaluator(args, stamp, policy_factory)
 
     class TrackingHooks(Hooks):
+        slot = 0
+
+        def checkpoint_path(self, step):
+            if not args.rolling_adapters or step % 100 == 0:
+                return super().checkpoint_path(step)
+            self.slot = 1 - self.slot
+            return os.path.join(self.adapter_root, f"rolling-{self.slot}")
+
+        def forward_backward(self, batch, advantages, keep) -> dict:
+            if gigpo_config is not None:
+                return self.model.gigpo_step(batch, advantages, keep, self.grpo_config)
+            return super().forward_backward(batch, advantages, keep)
+
         def publish(self, step: int) -> str:
             name = super().publish(step)
             # Subsequent rollouts must request the adapter, not the base model.
             served_name["name"] = name
+            if args.rolling_adapters:
+                def receipt():
+                    import json
+                    from pathlib import Path
+                    path = self.last_path
+                    temp = Path(self.adapter_root) / "published.tmp"
+                    temp.write_text(json.dumps(dict(step=step, path=os.path.abspath(path))))
+                    temp.replace(temp.with_name("published.json"))
+                distributed.from_main(self.accelerator, receipt)
             return name
 
     hooks = TrackingHooks(
@@ -274,8 +363,10 @@ def main() -> int:
             group_size=args.group_size, batch_size=args.batch_size,
             concurrency=args.concurrency, eval_every=args.eval_every,
             save_every=args.save_every, seed=args.seed,
+            gigpo_config=gigpo_config, curriculum=curriculum,
         ),
         metrics_path=args.metrics if main_rank else "",
+        snapshot=snapshot,
     )
 
     if main_rank:

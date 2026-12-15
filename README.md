@@ -1,6 +1,6 @@
-# Apocalypse RL
+# PolyMe RL
 
-Standalone Deep Research Agentic RL environment extracted from Apocalypse. It
+Standalone Deep Research Agentic RL environment . It
 trains a Qwen policy to solve multi-hop HotpotQA questions by searching a frozen
 66,581-paragraph corpus, opening evidence, and submitting a cited answer.
 
@@ -59,7 +59,7 @@ pip install -r rl/requirements-trainer.txt
 
 ## Live dashboard
 
-The trainer appends one JSON object per optimizer step. Start the dashboard in
+The trainer appends one JSON object per rollout round, including its optimizer update count. Start the dashboard in
 a second terminal:
 
 ```bash
@@ -74,7 +74,7 @@ Open <http://127.0.0.1:7860>. The page refreshes every five seconds and shows:
 - fixed dev pass@1 on evaluation steps;
 - loss, KL, entropy, clip fraction, and gradient norm;
 - format validity, give-up and verifier-void rates;
-- active curriculum size and rollout/training time;
+- active, hard and easy question counts, replay and reactivation totals, and rollout/training time;
 - recent checkpoints and optimizer steps.
 
 No Node build and no charting service are required. The dashboard is a small
@@ -82,6 +82,10 @@ standard-library HTTP server over the append-only JSONL file, so completed runs
 remain replayable offline.
 
 ## Training
+
+For Qwen3-8B on a single node with four 40 GB A100s, see the
+[GiGPO launch and ablation guide](rl/GIGPO.md). The trainer defaults to GRPO.
+Use `--adv-estimator gigpo` to enable turn-level credit assignment.
 
 Collect and train the SFT cold start:
 
@@ -113,8 +117,8 @@ python -m rl.checks.rl_check --offline
 
 ## Published adapters
 
-- [Qwen3-8B SFT LoRA](https://huggingface.co/lauxian5520/apocalypse-qwen3-8b-sft)
-- [Qwen3-8B GRPO-500 LoRA](https://huggingface.co/lauxian5520/apocalypse-qwen3-8b-grpo500)
+- [Qwen3-8B SFT LoRA]()
+- [Qwen3-8B GRPO-500 LoRA]()
 
 Both adapters require the `Qwen/Qwen3-8B` base model.
 

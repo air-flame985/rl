@@ -6,6 +6,19 @@ def world_size() -> int:
     return int(os.environ.get("WORLD_SIZE", "1"))
 
 
+def local_microbatches(length: int, micro_size: int, rank: int, world: int):
+    """Yield (sample indices, is_padding) after global advantage estimation.
+
+    All ranks need equal FSDP forward/backward counts. An idle rank repeats
+    one real example with zero loss so sparse logits still have valid positions.
+    """
+    if micro_size < 1 or not 0 <= rank < world:
+        raise ValueError("Invalid micro-batch size or rank")
+    for start in range(0, length, micro_size * world):
+        indices = list(range(start + rank, min(start + micro_size * world, length), world))
+        yield indices or [start], not indices
+
+
 def validate_gpu_layout(rollout_gpus: str = "", tensor_parallel_size: int = 0) -> None:
     """Reject overlap between trainer and a locally launched vLLM server."""
     visible = [x.strip() for x in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if x.strip()]
@@ -45,7 +58,11 @@ def create_accelerator():
         cpu_ram_efficient_loading=True,
         state_dict_type="SHARDED_STATE_DICT",
     )
-    accelerator = Accelerator(fsdp_plugin=plugin, mixed_precision="no")
+    # Rank zero runs the entire dev evaluation before broadcasting to workers.
+    from datetime import timedelta
+    from accelerate.utils import InitProcessGroupKwargs
+    timeout = InitProcessGroupKwargs(timeout=timedelta(hours=1))
+    accelerator = Accelerator(fsdp_plugin=plugin, mixed_precision="no", kwargs_handlers=[timeout])
     if accelerator.num_processes != world_size():
         raise SystemExit("Accelerate 初始化的进程数与 WORLD_SIZE 不一致")
     return accelerator

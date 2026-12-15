@@ -1,5 +1,4 @@
 """Cross-process request budget for bounded acceptance; no prompts or secrets stored."""
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,7 @@ def reserve_request(payload):
         return
     if not settings.model_request_ledger:
         raise ConfigurationError('限额调用必须配置 MODEL_REQUEST_LEDGER')
+    import fcntl
     path=Path(settings.model_request_ledger)
     path.parent.mkdir(parents=True,exist_ok=True)
     with path.open('a+') as ledger:
@@ -38,6 +38,7 @@ def record_usage(raw):
     settings=get_settings()
     if not raw or not settings.model_request_limit or not settings.model_request_ledger:
         return
+    import fcntl
     with Path(settings.model_request_ledger).open('r+') as ledger:
         fcntl.flock(ledger,fcntl.LOCK_EX)
         state=json.load(ledger)

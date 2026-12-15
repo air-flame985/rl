@@ -1,1 +1,1 @@
-"""Dependency-free training dashboard for Apocalypse RL."""
+"""Dependency-free training dashboard for PolyMe RL."""

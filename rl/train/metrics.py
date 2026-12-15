@@ -5,7 +5,7 @@ each is here because it catches a specific failure that the reward curve hides:
 
 | metric | what its failure looks like |
 |---|---|
-| `all_zero_groups` | no gradient at all; reward flat and *nothing is wrong* in the loss |
+| `all_zero_groups` | equal terminal rewards, possibly with GiGPO step signal |
 | `clip_fraction` | ~0 means the step did nothing; ~1 means the policy ran away from the sampler |
 | `kl` | climbing means drifting off the reference, usually just before collapse |
 | `entropy` | falling fast means exploration is dead and the reward will plateau |
@@ -28,7 +28,7 @@ from dataclasses import dataclass, field, asdict
 
 @dataclass
 class StepMetrics:
-    """One optimiser step."""
+    """One rollout round, with zero or more optimizer updates."""
 
     step: int = 0
     # ── reward side ───────────────────────────────────────────────
@@ -51,7 +51,24 @@ class StepMetrics:
     # ── signal health ─────────────────────────────────────────────
     groups: int = 0
     all_zero_groups: float = 0.0
+    sampled_questions: int = 0
     curriculum_active: int = 0
+    curriculum_hard: int = 0
+    curriculum_easy: int = 0
+    curriculum_new_hard: int = 0
+    curriculum_hard_due: int = 0
+    curriculum_incomplete: int = 0
+    curriculum_updates: int = 0
+    replay_ratio: float = 0.0
+    replay_questions: int = 0
+    replay_reactivated: int = 0
+    replay_failed: int = 0
+    replay_forced: bool = False
+    easy_probes: int = 0
+    optimizer_steps: int = 0
+    packed_samples: int = 0
+    rollout_samples: int = 0
+    usable_samples: int = 0
     # ── cost ──────────────────────────────────────────────────────
     rollout_seconds: float = 0.0
     train_seconds: float = 0.0
@@ -60,6 +77,7 @@ class StepMetrics:
     # Populated only on eval steps. Keeping these in the same JSONL row makes
     # the dashboard replayable with no second log to join by step.
     eval_n: int = 0
+    eval_errors: int = 0
     eval_pass_at_1: float | None = None
     eval_mean_reward: float | None = None
     eval_format_valid: float | None = None
@@ -87,7 +105,7 @@ class MetricLog:
             f.write("\n")
             f.flush()
 
-    def warnings(self, metrics: StepMetrics) -> list[str]:
+    def warnings(self, metrics: StepMetrics, *, warn_zero_groups: bool = True) -> list[str]:
         """Health checks worth interrupting a run for.
 
         Deliberately phrased as what to *do*, not just what is wrong: these fire
@@ -95,13 +113,14 @@ class MetricLog:
         low" makes the reader re-derive the implication every time.
         """
         out = []
-        if metrics.all_zero_groups > 0.7:
+        if warn_zero_groups and metrics.all_zero_groups > 0.7:
             out.append(
-                f"{metrics.all_zero_groups:.0%} 的组奖励全零——这些组的 advantage 恒为 0，"
-                f"梯度为零而算力照付。策略太弱，应该先做 SFT 冷启动"
+                f"{metrics.all_zero_groups:.0%} 的题组奖励无差异，检查组内全对、全错及有效样本数"
             )
-        if metrics.groups and metrics.clip_fraction < 1e-4:
-            out.append("clip_fraction≈0：这一步几乎没有更新，检查 logp_old 是否被误重算")
+        if metrics.groups and metrics.clip_fraction < 1e-4 and metrics.grad_norm == 0:
+            out.append("裁剪率和梯度范数均接近零，请检查有效样本、优势及更新次数")
+        if metrics.rollout_samples and not metrics.packed_samples:
+            out.append("没有可训练轨迹，请检查 rollout 错误、序列长度和采样 token 对齐")
         if metrics.clip_fraction > 0.5:
             out.append(f"clip_fraction={metrics.clip_fraction:.0%}：策略已跑离采样分布，应减小步长")
         if metrics.gave_up > 0.3:

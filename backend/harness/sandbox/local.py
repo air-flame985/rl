@@ -12,7 +12,8 @@ limits, a wall-clock timeout, and a bounded amount of output.
 import asyncio
 import logging
 import os
-import resource
+if os.name == "posix":
+    import resource
 import shlex
 import signal
 import sys
@@ -55,6 +56,8 @@ class LocalSandbox:
         return self._workspace.resolve(relative)
 
     async def run(self, command: str, timeout: int = 0) -> ExecResult:
+        if os.name != "posix":
+            raise RuntimeError("Local shell execution requires POSIX resource limits")
         argv = parse_command(command)
         timeout = timeout or settings.harness_shell_timeout_seconds
         cwd = self._workspace.ensure()

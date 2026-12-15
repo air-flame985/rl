@@ -183,6 +183,9 @@ def train(args) -> int:
         return 1
 
     dataset = sft.build_dataset(kept)
+    if not dataset:
+        raise RuntimeError("SFT 打包后没有可训练样本")
+    total_steps = args.epochs * ((len(dataset) + args.batch_size - 1) // args.batch_size)
     trainable = sum(sum(s.mask) for s in dataset)
     if main_rank:
         print(f"\n分词后 {len(dataset)} 条 · 可训练 {trainable} token "
@@ -205,6 +208,12 @@ def train(args) -> int:
             if step <= args.resume_step:
                 continue
             stats = model.sft_step(batch)
+            if args.metrics and main_rank:
+                import json
+                os.makedirs(os.path.dirname(os.path.abspath(args.metrics)), exist_ok=True)
+                with open(args.metrics, "a", encoding="utf-8") as log:
+                    log.write(json.dumps(dict(step=step, total=total_steps, epoch=epoch, **stats),
+                                         allow_nan=False) + "\n")
             if step % args.log_every == 0 and main_rank:
                 print(f"  epoch {epoch} step {step:4}  loss {stats['loss']:.4f}  "
                       f"grad {stats['grad_norm']:.3f}  tokens {stats['trainable_tokens']}")
@@ -262,6 +271,7 @@ def main() -> int:
     t.add_argument("--device", default="cuda")
     t.add_argument("--max-per-question", type=int, default=2)
     t.add_argument("--min-reward", type=float, default=1.0)
+    t.add_argument("--metrics", default="", help="逐步写入 SFT 指标 JSONL")
     t.add_argument("--log-every", type=int, default=10)
     t.add_argument("--seed", type=int, default=0)
     t.set_defaults(func=train)

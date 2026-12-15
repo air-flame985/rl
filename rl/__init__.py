@@ -1,4 +1,4 @@
-"""天启·深研场 — the Deep Research RL environment, synthesis and training side.
+"""PolyMe·深研场 — the Deep Research RL environment, synthesis and training side.
 
 `rl/` depends on `backend/harness`; `backend/` never imports `rl/`. That
 direction is deliberate and load-bearing: the corpus reader, the BM25 index and

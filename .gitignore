@@ -27,3 +27,9 @@ rl/env/qwen25/
 !rl/data/splits/*
 !rl/data/corpus/manifest.json
 !rl/data/corpus/one_query.*.json
+
+# Personal / local-only files
+*.pdf
+resume_project.md
+rl/REMOTE_RUN.md
+
