@@ -18,7 +18,7 @@ python -m rl.checks.gigpo_check
 python -m rl.checks.rl_check --offline
 ```
 
-仓库只带语料清单。setup 会重建语料和索引、核对哈希并预取分词器。全量自检也用 Qwen2.5 分词器，第一次运行时需要能从 Hub 获取或已缓存。训练还需要本地 SFT adapter，可以自行训练，或者把[公开的 Qwen3-8B SFT LoRA]()下载到下方目录。确认 `adapter_config.json` 和权重在该目录内，LoRA rank 不超过 32。
+仓库只带语料清单。setup 会重建语料和索引、核对哈希并预取分词器。全量自检也用 Qwen2.5 分词器，第一次运行时需要能从 Hub 获取或已缓存。训练还需要本地 SFT adapter，可以自行训练，或者把[公开的 Qwen3-8B SFT LoRA](https://www.modelscope.cn/models/ljrname/PolyMe-Qwen3-8B-SFT)下载到下方目录。确认 `adapter_config.json` 和权重在该目录内，LoRA rank 不超过 32。
 
 ### 运行
 

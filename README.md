@@ -115,12 +115,19 @@ Run the offline delivery checks before a real GPU job:
 python -m rl.checks.rl_check --offline
 ```
 
-## Published adapters
+## Published adapters & datasets
 
-- [Qwen3-8B SFT LoRA]()
-- [Qwen3-8B GRPO-500 LoRA]()
+ModelScope LoRA adapters (require the `Qwen/Qwen3-8B` base model):
 
-Both adapters require the `Qwen/Qwen3-8B` base model.
+- [Qwen3-8B SFT LoRA](https://www.modelscope.cn/models/ljrname/PolyMe-Qwen3-8B-SFT)
+- [Qwen3-8B GRPO-500 LoRA](https://www.modelscope.cn/models/ljrname/PolyMe-Qwen3-8B-GRPO-500)
+- [Qwen3-8B GiGPO-500 LoRA](https://www.modelscope.cn/models/ljrname/PolyMe-Qwen3-8B-GiGPO-500)
+
+ModelScope datasets:
+
+- [PolyMe-HotpotQA-Teacher](https://www.modelscope.cn/datasets/ljrname/PolyMe-HotpotQA-Teacher)
+- [PolyMe-HotpotQA-Splits](https://www.modelscope.cn/datasets/ljrname/PolyMe-HotpotQA-Splits)
+- [PolyMe-HotpotQA-SFT-Clean](https://www.modelscope.cn/datasets/ljrname/PolyMe-HotpotQA-SFT-Clean)
 
 ## License
 

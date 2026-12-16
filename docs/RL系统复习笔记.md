@@ -902,8 +902,15 @@ GRPO-500 相比 SFT 净增 `+6.1%`，配对 bootstrap 95% 区间为 `[+3.1%, +9.
 
 最终开放的是 LoRA adapter，不是可以单独运行的完整模型；加载时还需要 `Qwen/Qwen3-8B` 基座。
 
-- [SFT LoRA]()
-- [GRPO-500 LoRA]()
+- [SFT LoRA](https://www.modelscope.cn/models/ljrname/PolyMe-Qwen3-8B-SFT)
+- [GRPO-500 LoRA](https://www.modelscope.cn/models/ljrname/PolyMe-Qwen3-8B-GRPO-500)
+- [GiGPO-500 LoRA](https://www.modelscope.cn/models/ljrname/PolyMe-Qwen3-8B-GiGPO-500)
+
+公开数据集（ModelScope）：
+
+- [PolyMe-HotpotQA-Teacher](https://www.modelscope.cn/datasets/ljrname/PolyMe-HotpotQA-Teacher)
+- [PolyMe-HotpotQA-Splits](https://www.modelscope.cn/datasets/ljrname/PolyMe-HotpotQA-Splits)
+- [PolyMe-HotpotQA-SFT-Clean](https://www.modelscope.cn/datasets/ljrname/PolyMe-HotpotQA-SFT-Clean)
 
 如果目标是复现最终 RL 效果，应加载 GRPO-500；如果要研究 RL 带来的增量，则同时评估 SFT 和 GRPO-500。
 

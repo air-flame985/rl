@@ -29,10 +29,10 @@ function pipeline(data) {
   }
   const scores=$('scores');
   scores.replaceChildren();
-  for(const [key,name] of Object.entries({base:'基模',grpo:'公开 GRPO-500',sft:'自训 SFT',gigpo:'自训 GiGPO'})) {
+  for(const [key,name] of Object.entries({base:'基模',grpo:'GRPO-500',sft:'SFT',gigpo:'GiGPO'})) {
     const s=data.scores[key], card=document.createElement('article');
     const label=document.createElement('p'), value=document.createElement('strong'), note=document.createElement('small');
-    label.textContent=name+' · Test pass@1';
+    label.textContent=name+' · Test pass@1'+(key==='gigpo'?' · 目标 43.1%':'');
     value.textContent=s?.status==='complete'?pct(s['pass@1']):'—';
     note.textContent=s?`${s.completed} / ${s.expected} 题 · ${s.errors} 异常 · 格式 ${pct(s.format_valid)}`:'等待评测';
     card.append(label,value,note);

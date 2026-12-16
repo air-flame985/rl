@@ -1,6 +1,7 @@
 # 已有 Qwen3-8B 实验成果
 
-公开权重（LoRA adapter）：[SFT]() · [GRPO-500]()。两者都需要 `Qwen/Qwen3-8B` 基座；不能作为完整模型单独加载。
+公开权重（LoRA adapter）：[SFT](https://www.modelscope.cn/models/ljrname/PolyMe-Qwen3-8B-SFT) · [GRPO-500](https://www.modelscope.cn/models/ljrname/PolyMe-Qwen3-8B-GRPO-500) · [GiGPO-500](https://www.modelscope.cn/models/ljrname/PolyMe-Qwen3-8B-GiGPO-500)。均需要 `Qwen/Qwen3-8B` 基座；不能作为完整模型单独加载。
+公开数据集：[PolyMe-HotpotQA-Teacher](https://www.modelscope.cn/datasets/ljrname/PolyMe-HotpotQA-Teacher) · [PolyMe-HotpotQA-Splits](https://www.modelscope.cn/datasets/ljrname/PolyMe-HotpotQA-Splits) · [PolyMe-HotpotQA-SFT-Clean](https://www.modelscope.cn/datasets/ljrname/PolyMe-HotpotQA-SFT-Clean)。
 
 已有本地记录：SFT 710 步、GRPO 500 步；本轮交付未重新训练。
 主指标使用完整选定题目数，错误与缺失按失败计。有效轨迹指标单独列出。
